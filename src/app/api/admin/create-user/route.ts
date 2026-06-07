@@ -1,0 +1,163 @@
+import { createClient } from '@supabase/supabase-js';
+import { createServerClient } from '@supabase/ssr';
+import { cookies } from 'next/headers';
+import { NextResponse } from 'next/server';
+import { DEFAULT_ADMINS } from '../../../../lib/constants';
+import { sendEmail } from '@/lib/email';
+
+// Helper function to get the admin client
+function getSupabaseAdmin() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  
+  if (!url || !key) {
+    throw new Error('Supabase admin environment variables are missing');
+  }
+  
+  return createClient(url, key, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false
+    }
+  });
+}
+
+export async function POST(req: Request) {
+  try {
+    const { email, password, fullName } = await req.json();
+
+    if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      console.error('CRITICAL: SUPABASE_SERVICE_ROLE_KEY is missing in env');
+      return NextResponse.json({ error: 'Server configuration error: Service Role Key missing' }, { status: 500 });
+    }
+
+    if (!email || !password) {
+      return NextResponse.json({ error: 'Email and password are required' }, { status: 400 });
+    }
+
+    // 1. Initialize admin client safely
+    const supabaseAdmin = getSupabaseAdmin();
+
+    // 2. Verify the requester is an admin
+    const cookieStore = await cookies();
+    
+    // Ensure we have values to prevent crash during build time evaluation
+    const anonUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || 'https://placeholder.supabase.co';
+    const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || 'placeholder';
+
+    const supabase = createServerClient(
+      anonUrl,
+      anonKey,
+      {
+        cookies: {
+          getAll() {
+            return cookieStore.getAll()
+          },
+          setAll(cookiesToSet) {
+            cookiesToSet.forEach(({ name, value, options }) => cookieStore.set(name, value, options))
+          },
+        },
+      }
+    );
+
+    const { data: { user }, error: authError } = await supabase.auth.getUser();
+
+    if (authError || !user) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    // Check if user is admin
+    const adminEmailsEnv = process.env.NEXT_PUBLIC_ADMIN_EMAILS;
+    const ADMIN_EMAILS = Array.from(new Set([
+      ...(adminEmailsEnv ? adminEmailsEnv.split(',') : []),
+      ...DEFAULT_ADMINS
+    ])).map(e => e.trim().toLowerCase()).filter(Boolean);
+
+    const userEmail = (user.email || "").toLowerCase();
+    
+    let isDbAdmin = false;
+    try {
+      const { data: userProfile } = await supabaseAdmin
+        .from('profiles')
+        .select('role')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (userProfile && (userProfile.role?.trim().toLowerCase() === 'admin' || userProfile.role?.trim().toLowerCase() === 'super_admin')) {
+        isDbAdmin = true;
+      }
+    } catch (e) {
+      console.error("Error checking db admin status:", e);
+    }
+    
+    if (!ADMIN_EMAILS.includes(userEmail) && !isDbAdmin) {
+      return NextResponse.json({ error: 'Forbidden: Admin access required' }, { status: 403 });
+    }
+
+    // 2. Create the new user
+    const { data: newUser, error: createError } = await supabaseAdmin.auth.admin.createUser({
+      email: email,
+      password: password,
+      email_confirm: true, // Auto-confirm email
+      user_metadata: {
+        full_name: fullName
+      }
+    });
+
+    if (createError) {
+      console.error('Error creating user:', createError);
+      return NextResponse.json({ error: createError.message }, { status: 500 });
+    }
+
+    // 3. Create profile for the new user (or update if trigger already ran)
+    const { error: profileError } = await supabaseAdmin
+      .from('profiles')
+      .upsert({
+        id: newUser.user.id,
+        full_name: fullName,
+        role: 'member'
+      }, { onConflict: 'id' });
+
+    if (profileError) {
+      console.error('Error creating profile:', profileError);
+      // We don't rollback user creation, but we log the error
+    }
+
+    // 4. Send Welcome Email
+    try {
+      await sendEmail({
+        to: email,
+        subject: 'Welcome to Josephite Math Club!',
+        html: `
+          <div style="font-family: sans-serif; padding: 20px; color: #333; border: 1px solid #e5e7eb; border-radius: 8px; max-width: 600px; margin: 0 auto;">
+            <h1 style="color: #0c4a6e; margin-bottom: 20px;">Welcome to JMC, ${fullName}!</h1>
+            <p style="font-size: 16px; line-height: 1.5;">Your account has been successfully created. We are excited to have you as a member of the Josephite Math Club.</p>
+            
+            <div style="background-color: #f0f9ff; padding: 15px; border-radius: 6px; margin: 20px 0;">
+              <h2 style="font-size: 14px; color: #0369a1; margin-top: 0;">Login Credentials:</h2>
+              <p style="margin: 5px 0;"><strong>Email:</strong> ${email}</p>
+              <p style="margin: 5px 0;"><strong>Password:</strong> Your provided phone number</p>
+            </div>
+            
+            <p style="font-size: 16px; line-height: 1.5;">You can now sign in to your dashboard to view your profile and participate in upcoming events.</p>
+            
+            <div style="text-align: center; margin: 30px 0;">
+              <a href="${process.env.NEXT_PUBLIC_APP_URL || ''}/auth?mode=login" style="background-color: #0c4a6e; color: white; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">Sign In Now</a>
+            </div>
+            
+            <hr style="border: none; border-top: 1px solid #eee; margin: 20px 0;" />
+            <p style="font-size: 12px; color: #6b7280; text-align: center;">Josephite Math Club Automated System</p>
+          </div>
+        `,
+        text: `Welcome to Josephite Math Club, ${fullName}!\n\nYour account has been successfully created.\n\nLogin Credentials:\nEmail: ${email}\nPassword: Your provided phone number\n\nYou can sign in at: ${process.env.NEXT_PUBLIC_APP_URL || ''}/auth?mode=login`,
+      });
+    } catch (emailErr) {
+      console.error('Failed to send welcome email:', emailErr);
+      // We don't fail the request if email fails
+    }
+
+    return NextResponse.json({ userId: newUser.user.id });
+  } catch (err: any) {
+    console.error('API Error:', err);
+    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+  }
+}
